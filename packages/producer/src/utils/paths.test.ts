@@ -12,9 +12,14 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { resolve } from "node:path";
+import { resolve, win32 } from "node:path";
 
-import { isPathInside, toExternalAssetKey } from "./paths.js";
+import {
+  isPathInside,
+  toExternalAssetKey,
+  formatCaptureFrameName,
+  formatExportFrameName,
+} from "./paths.js";
 
 describe("isPathInside", () => {
   it("returns true when child is directly inside parent", () => {
@@ -44,8 +49,41 @@ describe("isPathInside", () => {
     expect(isPathInside(resolve("/foo/bar/../../etc/passwd"), resolve("/foo/bar"))).toBe(false);
   });
 
+  it("returns true for a child whose name starts with two dots", () => {
+    // `..assets` is an ordinary directory name, not a parent-dir segment.
+    expect(isPathInside(resolve("/foo/bar/..assets/logo.png"), resolve("/foo/bar"))).toBe(true);
+    expect(isPathInside(resolve("/foo/bar/..intro.mp4"), resolve("/foo/bar"))).toBe(true);
+    expect(
+      isPathInside(
+        win32.resolve("C:\\project\\..fonts\\Inter.woff2"),
+        win32.resolve("C:\\project"),
+        {
+          pathModule: win32,
+        },
+      ),
+    ).toBe(true);
+  });
+
+  it("still rejects a Windows child above the parent", () => {
+    expect(
+      isPathInside(win32.resolve("C:\\project\\..\\secret.txt"), win32.resolve("C:\\project"), {
+        pathModule: win32,
+      }),
+    ).toBe(false);
+  });
+
   it("normalises trailing slashes on parent", () => {
     expect(isPathInside(resolve("/foo/bar/baz"), resolve("/foo/bar/"))).toBe(true);
+  });
+
+  it("handles Windows paths under the parent directory", () => {
+    expect(
+      isPathInside(
+        win32.resolve("C:\\compiled\\__hyperframes_video_frames\\video\\frame_000001.jpg"),
+        win32.resolve("C:\\compiled"),
+        { pathModule: win32 },
+      ),
+    ).toBe(true);
   });
 });
 
@@ -121,5 +159,29 @@ describe("toExternalAssetKey", () => {
     // Key cannot start with a separator or drive letter.
     expect(key.startsWith("/")).toBe(false);
     expect(/^[A-Za-z]:/.test(key)).toBe(false);
+  });
+});
+
+describe("formatCaptureFrameName", () => {
+  it("returns zero-padded filename for zero-based index", () => {
+    expect(formatCaptureFrameName(0, "jpg")).toBe("frame_000000.jpg");
+  });
+
+  it("pads to 6 digits for large indices", () => {
+    expect(formatCaptureFrameName(999999, "png")).toBe("frame_999999.png");
+  });
+
+  it("handles mid-range indices", () => {
+    expect(formatCaptureFrameName(42, "jpg")).toBe("frame_000042.jpg");
+  });
+});
+
+describe("formatExportFrameName", () => {
+  it("returns one-based filename from zero-based input", () => {
+    expect(formatExportFrameName(0, "png")).toBe("frame_000001.png");
+  });
+
+  it("increments index by 1", () => {
+    expect(formatExportFrameName(4, "png")).toBe("frame_000005.png");
   });
 });

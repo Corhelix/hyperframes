@@ -1,6 +1,6 @@
 {
   "name": "@hyperframes/shader-transitions",
-  "version": "0.4.11",
+  "version": "0.10.46",
   "description": "WebGL shader transitions for HyperFrames compositions",
   "repository": {
     "type": "git",
@@ -15,9 +15,10 @@
   "types": "./src/index.ts",
   "exports": {
     ".": {
+      "bun": "./src/index.ts",
+      "import": "./src/index.ts",
       "types": "./src/index.ts",
       "script": "./dist/index.global.js",
-      "import": "./src/index.ts",
       "require": "./dist/index.cjs"
     }
   },
@@ -36,15 +37,16 @@
   },
   "scripts": {
     "build": "tsup",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node ../../node_modules/typescript-native/bin/tsc --noEmit",
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
     "html2canvas": "^1.4.1"
   },
   "devDependencies": {
+    "@hyperframes/core": "workspace:*",
     "tsup": "^8.0.0",
     "typescript": "^5.0.0",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   }
 }

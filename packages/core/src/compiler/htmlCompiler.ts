@@ -1,9 +1,11 @@
 import { resolve } from "path";
+import { decodedUrlPath } from "@hyperframes/parsers/asset-paths";
 import {
   compileTimingAttrs,
   injectDurations,
   extractResolvedMedia,
   clampDurations,
+  shouldClampResolvedMediaDuration,
   type ResolvedDuration,
 } from "./timingCompiler";
 
@@ -13,8 +15,42 @@ import {
  */
 export type MediaDurationProber = (src: string) => Promise<number>;
 
+const MEDIA_PROBE_CONCURRENCY = 8;
+
 function resolveMediaSrc(src: string, projectDir: string): string {
-  return src.startsWith("http://") || src.startsWith("https://") ? src : resolve(projectDir, src);
+  return src.startsWith("http://") || src.startsWith("https://")
+    ? src
+    : resolve(projectDir, decodedUrlPath(src));
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runWorker = async (): Promise<void> => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++;
+      results[index] = await worker(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => runWorker()));
+  return results;
+}
+
+function createCachedProber(probeMediaDuration: MediaDurationProber): MediaDurationProber {
+  const cache = new Map<string, Promise<number>>();
+  return (src: string) => {
+    let pending = cache.get(src);
+    if (!pending) {
+      pending = probeMediaDuration(src);
+      cache.set(src, pending);
+    }
+    return pending;
+  };
 }
 
 /**
@@ -22,7 +58,8 @@ function resolveMediaSrc(src: string, projectDir: string): string {
  *
  * 1. Static pass: compileTimingAttrs() adds data-end where data-duration exists
  * 2. For unresolved video/audio (no data-duration): probe via probeMediaDuration, inject durations
- * 3. For pre-resolved video/audio: validate data-duration against actual source, clamp if needed
+ * 3. For pre-resolved audio: clamp data-duration to playable source when needed.
+ *    Explicit video slots are preserved and hold their final frame.
  *
  * @param rawHtml - The raw HTML string
  * @param projectDir - The project directory for resolving relative paths
@@ -37,26 +74,28 @@ export async function compileHtml(
   let html = staticCompiled;
 
   if (!probeMediaDuration) return html;
+  const cachedProbe = createCachedProber(probeMediaDuration);
 
-  // Phase 1: Resolve missing durations
+  // Phase 1: Resolve missing durations (deduped + bounded parallel)
   const mediaUnresolved = unresolved.filter(
-    (el) => el.tagName === "video" || el.tagName === "audio",
+    (el) => (el.tagName === "video" || el.tagName === "audio") && Boolean(el.src),
   );
 
   if (mediaUnresolved.length > 0) {
-    const resolutions: ResolvedDuration[] = [];
+    const uniqueSrcs = Array.from(
+      new Set(mediaUnresolved.map((el) => resolveMediaSrc(el.src!, projectDir))),
+    );
+    await mapWithConcurrency(uniqueSrcs, MEDIA_PROBE_CONCURRENCY, cachedProbe);
 
+    const resolutions: ResolvedDuration[] = [];
     for (const el of mediaUnresolved) {
-      if (!el.src) continue;
-      const src = resolveMediaSrc(el.src, projectDir);
-      const fileDuration = await probeMediaDuration(src);
+      const src = resolveMediaSrc(el.src!, projectDir);
+      const fileDuration = await cachedProbe(src);
       if (fileDuration <= 0) continue;
 
       const effectiveDuration = fileDuration - el.mediaStart;
-      resolutions.push({
-        id: el.id,
-        duration: effectiveDuration > 0 ? effectiveDuration : fileDuration,
-      });
+      const sourceDuration = effectiveDuration > 0 ? effectiveDuration : fileDuration;
+      resolutions.push({ id: el.id, duration: sourceDuration });
     }
 
     if (resolutions.length > 0) {
@@ -64,18 +103,34 @@ export async function compileHtml(
     }
   }
 
-  // Phase 2: Validate pre-resolved media — clamp data-duration to actual source duration
-  const preResolved = extractResolvedMedia(html);
-  const clampList: ResolvedDuration[] = [];
+  return clampProbedMedia(html, projectDir, cachedProbe);
+}
 
-  for (const el of preResolved) {
-    if (!el.src) continue;
-    const src = resolveMediaSrc(el.src, projectDir);
+async function clampProbedMedia(
+  html: string,
+  projectDir: string,
+  probeMediaDuration: MediaDurationProber,
+): Promise<string> {
+  // Phase 2: Bound authored audio to playable source. Explicit video slots may
+  // outlive their source and render by holding the final frame (never clamped).
+  const clampCandidates = extractResolvedMedia(html).filter(
+    (el) => el.tagName === "audio" && Boolean(el.src) && !el.loop,
+  );
+  if (clampCandidates.length === 0) return html;
+
+  const uniqueSrcs = Array.from(
+    new Set(clampCandidates.map((el) => resolveMediaSrc(el.src!, projectDir))),
+  );
+  await mapWithConcurrency(uniqueSrcs, MEDIA_PROBE_CONCURRENCY, probeMediaDuration);
+
+  const clampList: ResolvedDuration[] = [];
+  for (const el of clampCandidates) {
+    const src = resolveMediaSrc(el.src!, projectDir);
     const fileDuration = await probeMediaDuration(src);
     if (fileDuration <= 0) continue;
 
     const maxDuration = fileDuration - el.mediaStart;
-    if (maxDuration > 0 && el.duration > maxDuration) {
+    if (maxDuration > 0 && shouldClampResolvedMediaDuration(el.tagName, el.duration, maxDuration)) {
       clampList.push({ id: el.id, duration: maxDuration });
     }
   }

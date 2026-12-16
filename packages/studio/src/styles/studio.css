@@ -1,13 +1,33 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss" source(none);
+@import "./palette-reset.css";
+@import "./theme.css";
+@import "./components.css";
+
+/* Explicit sources: Studio's own TypeScript and its shell HTML. Automatic
+ * detection would walk up to the repo root and scan `data/projects`, gitignored user content. */
+@source "../**/*.{ts,tsx}";
+@source "../../index.html";
+
+/* Tailwind v4 preflight no longer gives enabled buttons a pointer cursor. */
+@layer base {
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+[data-theme-reveal]::view-transition-old(root),
+[data-theme-reveal]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
 
 body {
   margin: 0;
   padding: 0;
-  background: #0a0a0a;
-  color: #e5e5e5;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--color-bg-0);
+  color: var(--color-text-body);
+  font-family: var(--font-sans);
   overflow: hidden;
 }
 
@@ -25,18 +45,13 @@ body {
    */
   height: 100vh;
   height: 100dvh;
-}
-
-/* CodeMirror overrides */
-.cm-editor {
-  height: 100%;
-  font-size: 13px;
-}
-
-.cm-editor .cm-scroller {
-  font-family: "JetBrains Mono", "Fira Code", "SF Mono", monospace;
-}
-
-.cm-editor.cm-focused {
-  outline: none;
+  /*
+   * Nothing may overflow #root. Dockview parks hidden panel overlays below
+   * the dock, which made the document ~2x the viewport tall; body's
+   * overflow:hidden only blocks user scrolling, so scrollIntoView, focus()
+   * and find-in-page still scrolled the viewport and cut off the header
+   * (repro: select a clip, open the Grade group). `clip`, not `hidden`,
+   * which is itself programmatically scrollable.
+   */
+  overflow: clip;
 }

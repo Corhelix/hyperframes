@@ -1,294 +1,185 @@
-import { useRef, useCallback } from "react";
+import { useRef, useCallback, useEffect } from "react";
 import { usePlayerStore, liveTime, type TimelineElement } from "../store/playerStore";
 import { useMountEffect } from "../../hooks/useMountEffect";
+import { usePlaybackKeyboard } from "./usePlaybackKeyboard";
+import { useTimelineSyncCallbacks } from "./useTimelineSyncCallbacks";
+import { useShadowPreviewReload } from "./useShadowPreviewReload";
+import { resolveFramePlaybackAdapter } from "./playbackAdapterResolution";
+import { subscribePreviewFrame, transportAdapter } from "../store/previewFrameStore";
+import { clampToDuration } from "../lib/time";
+import { useTimelinePlayerLoop } from "./useTimelinePlayerLoop";
+import { logReload } from "../../utils/reloadDebug";
 
-interface PlaybackAdapter {
-  play: () => void;
-  pause: () => void;
-  seek: (time: number) => void;
-  getTime: () => number;
-  getDuration: () => number;
-  isPlaying: () => boolean;
+export type { ClipManifestClip } from "../lib/playbackTypes";
+export { createStaticSeekPlaybackAdapter } from "../lib/playbackAdapter";
+export {
+  buildStandaloneRootTimelineElement,
+  createTimelineElementFromManifestClip,
+  findTimelineDomNodeForClip,
+  getTimelineElementSelector,
+  mergeTimelineElementsPreservingDowngrades,
+  parseTimelineFromDOM,
+  readRootDeclaredDuration,
+  readTimelineDurationFromDocument,
+  resolveStandaloneRootCompositionSrc,
+} from "../lib/timelineDOM";
+export {
+  shouldIgnorePlaybackShortcutEvent,
+  shouldIgnorePlaybackShortcutTarget,
+} from "../lib/playbackShortcuts";
+
+import type { PlaybackAdapter, IframeWindow } from "../lib/playbackTypes";
+import { releaseStaticSeekCache, type StaticSeekCacheEntry } from "../lib/playbackAdapter";
+import { mergeTimelineElementsPreservingDowngrades } from "../lib/timelineDOM";
+import { findTimelineElementInIframe } from "../../hooks/timelineEditingHelpers";
+import { normalizeToZones } from "../components/timelineZones";
+import { applyPreviewAudioFlags, setPreviewPlaybackRate } from "../lib/timelineIframeHelpers";
+import { scrubMusicAtSeek, stopScrubPreviewAudio } from "../lib/playbackScrub";
+import { hasTimelinePerformanceFixtureLease } from "../lib/timelinePerformanceFixture";
+import { applyCachedSourceDurations, probeMissingSourceDurations } from "../lib/mediaProbe";
+import { shouldResumeForwardPlaybackAfterSeek, shouldStopAfterSeek } from "../lib/playbackSeek";
+import { applyPreviewVariablesToUrl } from "../../hooks/previewVariablesStore";
+import { isStudioManualEditGestureLiveIn } from "../../components/editor/manualEditGesture";
+import { createPreviewMessageHandler } from "./previewMessageRouter";
+import { usePreviewQualityForwarding } from "./usePreviewQualityForwarding";
+import { keepUnchangedElements, timelineElementsChanged } from "./timelinePlayerSync";
+import { safeContentDocument } from "./timelineSyncHydration";
+import { gestureDocumentOf } from "../../components/editor/previewSelection";
+import { sceneSwapFor, supersededByNewerEdit, swapFreshly } from "../sceneSwap";
+
+export interface UseTimelinePlayerOptions {
+  /** Runs right after a reloaded preview becomes the live iframe. */
+  onShadowPromoted?: () => void;
+  /** A reload was abandoned (cause in the message); the previous preview is still showing. */
+  onPreviewReloadFailed?: (message: string) => void;
+  holdPreviewStill?: (live: HTMLIFrameElement) => Promise<(() => void) | null>;
+  beforePreviewShown?: (shadow: HTMLIFrameElement) => Promise<void> | void;
 }
 
-interface TimelineLike {
-  play: () => void;
-  pause: () => void;
-  seek: (time: number) => void;
-  time: () => number;
-  duration: () => number;
-  isActive: () => boolean;
-}
+const publishSeek = (time: number, options?: { follow?: boolean }) =>
+  options?.follow === false ? liveTime.notify(time) : liveTime.notifySeek(time);
 
-interface ClipManifestClip {
-  id: string | null;
-  label: string;
-  start: number;
-  duration: number;
-  track: number;
-  kind: "video" | "audio" | "image" | "element" | "composition";
-  tagName: string | null;
-  compositionId: string | null;
-  parentCompositionId: string | null;
-  compositionSrc: string | null;
-  assetUrl: string | null;
-}
-
-interface ClipManifest {
-  clips: ClipManifestClip[];
-  scenes: Array<{ id: string; label: string; start: number; duration: number }>;
-  durationInFrames: number;
-}
-
-type IframeWindow = Window & {
-  __player?: PlaybackAdapter;
-  __timeline?: TimelineLike;
-  __timelines?: Record<string, TimelineLike>;
-  __clipManifest?: ClipManifest;
-};
-
-function wrapTimeline(tl: TimelineLike): PlaybackAdapter {
-  return {
-    play: () => tl.play(),
-    pause: () => tl.pause(),
-    seek: (t) => {
-      tl.pause();
-      tl.seek(t);
-    },
-    getTime: () => tl.time(),
-    getDuration: () => tl.duration(),
-    isPlaying: () => tl.isActive(),
-  };
-}
-
-/**
- * Parse [data-start] elements from a Document into TimelineElement[].
- * Shared helper — used by onIframeLoad fallback, handleMessage, and enrichMissingCompositions.
- */
-function parseTimelineFromDOM(doc: Document, rootDuration: number): TimelineElement[] {
-  const rootComp = doc.querySelector("[data-composition-id]");
-  const nodes = doc.querySelectorAll("[data-start]");
-  const els: TimelineElement[] = [];
-  let trackCounter = 0;
-
-  nodes.forEach((node) => {
-    if (node === rootComp) return;
-    const el = node as HTMLElement;
-    const startStr = el.getAttribute("data-start");
-    if (startStr == null) return;
-    const start = parseFloat(startStr);
-    if (isNaN(start)) return;
-
-    const tagLower = el.tagName.toLowerCase();
-    let dur = 0;
-    const durStr = el.getAttribute("data-duration");
-    if (durStr != null) dur = parseFloat(durStr);
-    if (isNaN(dur) || dur <= 0) dur = Math.max(0, rootDuration - start);
-
-    const trackStr = el.getAttribute("data-track-index");
-    const track = trackStr != null ? parseInt(trackStr, 10) : trackCounter++;
-    const entry: TimelineElement = {
-      id: el.id || el.className?.split(" ")[0] || tagLower,
-      tag: tagLower,
-      start,
-      duration: dur,
-      track: isNaN(track) ? 0 : track,
-    };
-
-    // Media elements
-    if (tagLower === "video" || tagLower === "audio" || tagLower === "img") {
-      const src = el.getAttribute("src");
-      if (src) entry.src = src;
-      const ms = el.getAttribute("data-media-start");
-      if (ms) entry.playbackStart = parseFloat(ms);
-      const vol = el.getAttribute("data-volume");
-      if (vol) entry.volume = parseFloat(vol);
-    }
-
-    // Sub-compositions
-    const compSrc =
-      el.getAttribute("data-composition-src") || el.getAttribute("data-composition-file");
-    const compId = el.getAttribute("data-composition-id");
-    if (compSrc) {
-      entry.compositionSrc = compSrc;
-    } else if (compId && compId !== rootComp?.getAttribute("data-composition-id")) {
-      // Inline composition — expose inner video for thumbnails
-      const innerVideo = el.querySelector("video[src]");
-      if (innerVideo) {
-        entry.src = innerVideo.getAttribute("src") || undefined;
-        entry.tag = "video";
-      }
-    }
-
-    els.push(entry);
-  });
-
-  return els;
-}
-
-function normalizePreviewViewport(doc: Document, win: Window): void {
-  if (doc.documentElement) {
-    doc.documentElement.style.overflow = "hidden";
-    doc.documentElement.style.margin = "0";
-  }
-  if (doc.body) {
-    doc.body.style.overflow = "hidden";
-    doc.body.style.margin = "0";
-  }
-  win.scrollTo({ top: 0, left: 0, behavior: "auto" });
-}
-
-function autoHealMissingCompositionIds(doc: Document): void {
-  const compositionIdRe = /data-composition-id=["']([^"']+)["']/gi;
-  const referencedIds = new Set<string>();
-  const scopedNodes = Array.from(doc.querySelectorAll("style, script"));
-  for (const node of scopedNodes) {
-    const text = node.textContent || "";
-    if (!text) continue;
-    let match: RegExpExecArray | null;
-    while ((match = compositionIdRe.exec(text)) !== null) {
-      const id = (match[1] || "").trim();
-      if (id) referencedIds.add(id);
-    }
-  }
-
-  if (referencedIds.size === 0) return;
-
-  const existingIds = new Set<string>();
-  const existingNodes = Array.from(doc.querySelectorAll<HTMLElement>("[data-composition-id]"));
-  for (const node of existingNodes) {
-    const id = node.getAttribute("data-composition-id");
-    if (id) existingIds.add(id);
-  }
-
-  for (const compId of referencedIds) {
-    if (compId === "root" || existingIds.has(compId)) continue;
-    const host =
-      doc.getElementById(`${compId}-layer`) ||
-      doc.getElementById(`${compId}-comp`) ||
-      doc.getElementById(compId);
-    if (!host) continue;
-    if (!host.getAttribute("data-composition-id")) {
-      host.setAttribute("data-composition-id", compId);
-    }
-  }
-}
-
-function unmutePreviewMedia(iframe: HTMLIFrameElement | null): void {
-  if (!iframe) return;
-  try {
-    iframe.contentWindow?.postMessage(
-      { source: "hf-parent", type: "control", action: "set-muted", muted: false },
-      "*",
-    );
-  } catch (err) {
-    console.warn("[useTimelinePlayer] Failed to unmute preview media", err);
-  }
-}
-
-/**
- * Resolve the underlying iframe from any host element. Supports:
- * - Direct `<iframe>` element (most common — studio's own `Player.tsx`)
- * - Custom elements (e.g. `<hyperframes-player>`) whose shadow DOM contains an iframe
- * - Wrapper elements whose light DOM contains a descendant iframe
- *
- * Exported so web-component consumers can pre-resolve the iframe before
- * assigning it to `iframeRef` returned by `useTimelinePlayer`. Returns `null`
- * when the element has no associated iframe yet.
- *
- * @example
- * ```tsx
- * const { iframeRef } = useTimelinePlayer();
- * const playerElRef = useRef<HyperframesPlayer>(null);
- *
- * useEffect(() => {
- *   iframeRef.current = resolveIframe(playerElRef.current);
- * }, [iframeRef]);
- * ```
- */
-export function resolveIframe(el: Element | null): HTMLIFrameElement | null {
-  if (!el) return null;
-  if (el instanceof HTMLIFrameElement) return el;
-  return el.shadowRoot?.querySelector("iframe") ?? el.querySelector("iframe") ?? null;
-}
-
-export function useTimelinePlayer() {
+// fallow-ignore-next-line complexity
+export function useTimelinePlayer({
+  onShadowPromoted,
+  onPreviewReloadFailed,
+  holdPreviewStill,
+  beforePreviewShown,
+}: UseTimelinePlayerOptions = {}) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const rafRef = useRef<number>(0);
   const probeIntervalRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
   const pendingSeekRef = useRef<number | null>(null);
   const isRefreshingRef = useRef(false);
+  const reverseRafRef = useRef<number>(0);
+  const shuttleDirectionRef = useRef<"forward" | "backward" | null>(null);
+  const shuttleSpeedIndexRef = useRef(0);
+  const iframeShortcutCleanupRef = useRef<(() => void) | null>(null);
+  const lastTimelineMessageRef = useRef<number>(0);
+  const staticSeekAdapterRef = useRef<StaticSeekCacheEntry | null>(null);
+  const staticSeekWarnedRef = useRef(false);
 
-  // ZERO store subscriptions — this hook never causes re-renders.
-  // All reads use getState() (point-in-time), all writes use the stable setters.
-  const { setIsPlaying, setCurrentTime, setDuration, setTimelineReady, setElements } =
+  const { setIsPlaying, setCurrentTime, setDuration, requestTimelineReady, setElements } =
     usePlayerStore.getState();
 
-  const getAdapter = useCallback((): PlaybackAdapter | null => {
-    try {
-      const iframe = iframeRef.current;
-      const win = iframe?.contentWindow as IframeWindow | null;
-      if (!win) return null;
+  // The fixture lease belongs at this shared synchronization boundary so every
+  // iframe discovery path has the same owner for deciding whether it may write.
+  const syncTimelineElements = useCallback(
+    // fallow-ignore-next-line complexity
+    (elements: TimelineElement[], nextDuration?: number) => {
+      if (hasTimelinePerformanceFixtureLease()) return;
+      const state = usePlayerStore.getState();
+      const resolvedDuration = nextDuration ?? state.duration;
+      // applyCachedSourceDurations re-applies the cached probe duration: re-derived
+      // elements (e.g. after a clip move) can arrive without sourceDuration, which
+      // otherwise makes trimmed waveforms lose their window.
+      // Enforced CapCut zoning (overlay → main → audio): normalize track indices
+      // on every discovery. Idempotent — already-zoned input is returned as-is, so
+      // drops persist zoned indices and reloads re-zone to the same (no drift).
+      const mergedElements = normalizeToZones(
+        applyCachedSourceDurations(
+          mergeTimelineElementsPreservingDowngrades(
+            state.elements,
+            elements,
+            state.duration,
+            resolvedDuration,
+            (element) =>
+              findTimelineElementInIframe(iframeRef.current, {
+                ...element,
+                kind: "composition",
+              }) !== null,
+          ),
+          state.timelineProjectId,
+        ),
+      );
 
-      if (win.__player && typeof win.__player.play === "function") {
-        return win.__player;
+      if (timelineElementsChanged(state.elements, mergedElements)) {
+        setElements(keepUnchangedElements(state.elements, mergedElements));
+      }
+      if (
+        Number.isFinite(nextDuration) &&
+        (nextDuration ?? 0) > 0 &&
+        nextDuration !== state.duration
+      ) {
+        setDuration(nextDuration ?? 0);
+      }
+      if (!state.timelineReady) {
+        // Same gate as initializeAdapter's own readiness wait: this is the
+        // message-based fallback for compositions that report their duration
+        // via clip manifest rather than the direct adapter, and it must not
+        // enable Play any earlier than that path does.
+        requestTimelineReady(safeContentDocument(iframeRef.current));
       }
 
-      if (win.__timeline) return wrapTimeline(win.__timeline);
+      // Asynchronously enrich media elements still missing sourceDuration
+      // (header-only probe, cheap), applying each resolved value to the store.
+      void probeMissingSourceDurations(mergedElements, state.timelineProjectId, (durations) => {
+        usePlayerStore.setState((state) => {
+          let patched: TimelineElement[] | null = null;
+          state.elements.forEach((element, idx) => {
+            const durationSeconds = durations.get(element.key ?? element.id);
+            if (durationSeconds === undefined || element.sourceDuration != null) return;
+            patched ??= state.elements.slice();
+            patched[idx] = { ...element, sourceDuration: durationSeconds };
+          });
+          return patched ? { elements: patched } : state;
+        });
+      });
+    },
+    [setElements, requestTimelineReady, setDuration],
+  );
 
-      if (win.__timelines) {
-        const keys = Object.keys(win.__timelines);
-        if (keys.length > 0) {
-          // Resolve the root composition id from the DOM — the outermost
-          // `[data-composition-id]` element is the master. Without this,
-          // Object.keys() order would let a sub-composition's timeline
-          // hijack play/pause/seek and the duration readout.
-          const rootId = iframe?.contentDocument
-            ?.querySelector("[data-composition-id]")
-            ?.getAttribute("data-composition-id");
-          const key = rootId && rootId in win.__timelines ? rootId : keys[keys.length - 1];
-          return wrapTimeline(win.__timelines[key]);
-        }
+  const getAdapter = useCallback(
+    (overrideIframe?: HTMLIFrameElement | null): PlaybackAdapter | null => {
+      try {
+        // undefined means "no override"; an explicit null override means "no adapter".
+        const iframe = overrideIframe !== undefined ? overrideIframe : iframeRef.current;
+        if (!iframe) return null;
+        const adapter = resolveFramePlaybackAdapter(iframe, {
+          cache: staticSeekAdapterRef,
+          warned: staticSeekWarnedRef,
+        });
+        return transportAdapter(adapter);
+      } catch {
+        return null;
       }
+    },
+    [],
+  );
 
-      return null;
-    } catch (err) {
-      console.warn("[useTimelinePlayer] Could not get playback adapter (cross-origin)", err);
-      return null;
-    }
-  }, []);
-
-  const startRAFLoop = useCallback(() => {
-    const tick = () => {
-      const adapter = getAdapter();
-      if (adapter) {
-        const time = adapter.getTime();
-        const dur = adapter.getDuration();
-        liveTime.notify(time); // direct DOM updates, no React re-render
-        if (time >= dur && !adapter.isPlaying()) {
-          setCurrentTime(time); // sync Zustand once at end
-          setIsPlaying(false);
-          cancelAnimationFrame(rafRef.current);
-          return;
-        }
-      }
-      rafRef.current = requestAnimationFrame(tick);
-    };
-    rafRef.current = requestAnimationFrame(tick);
-  }, [getAdapter, setCurrentTime, setIsPlaying]);
-
-  const stopRAFLoop = useCallback(() => {
-    cancelAnimationFrame(rafRef.current);
-  }, []);
+  const { startRAFLoop, stopRAFLoop, stopReverseLoop, stopPlayhead } = useTimelinePlayerLoop({
+    rafRef,
+    reverseRafRef,
+    getAdapter,
+    setCurrentTime,
+    setIsPlaying,
+    iframeRef,
+  });
 
   const applyPlaybackRate = useCallback((rate: number) => {
     const iframe = iframeRef.current;
     if (!iframe) return;
-    // Send to runtime via bridge (works with both new and CDN runtime)
-    iframe.contentWindow?.postMessage(
-      { source: "hf-parent", type: "control", action: "set-playback-rate", playbackRate: rate },
-      "*",
-    );
+    setPreviewPlaybackRate(iframe, rate);
     // Also set directly on GSAP timeline if accessible
     try {
       const win = iframe.contentWindow as IframeWindow | null;
@@ -302,510 +193,389 @@ export function useTimelinePlayer() {
           }
         }
       }
-    } catch (err) {
-      console.warn("[useTimelinePlayer] Could not set playback rate (cross-origin)", err);
-    }
+    } catch {}
   }, []);
-
+  const applyPreviewAudioState = useCallback(() => {
+    const { audioMuted, audioVolume } = usePlayerStore.getState();
+    applyPreviewAudioFlags(iframeRef.current, audioMuted, audioVolume);
+  }, []);
   const play = useCallback(() => {
+    const { timelineReady, playLocked } = usePlayerStore.getState();
+    if (!timelineReady || playLocked) return;
+    stopRAFLoop();
+    stopReverseLoop();
+    stopScrubPreviewAudio();
     const adapter = getAdapter();
     if (!adapter) return;
     if (adapter.getTime() >= adapter.getDuration()) {
-      adapter.seek(0);
+      adapter.seek(usePlayerStore.getState().inPoint ?? 0);
     }
-    unmutePreviewMedia(iframeRef.current);
     applyPlaybackRate(usePlayerStore.getState().playbackRate);
+    applyPreviewAudioState();
     adapter.play();
+    shuttleDirectionRef.current = "forward";
     setIsPlaying(true);
     startRAFLoop();
-  }, [getAdapter, setIsPlaying, startRAFLoop, applyPlaybackRate]);
-
-  const pause = useCallback(() => {
-    const adapter = getAdapter();
-    if (!adapter) return;
-    adapter.pause();
-    setCurrentTime(adapter.getTime()); // sync store so Split/Delete have accurate time
-    setIsPlaying(false);
-    stopRAFLoop();
-  }, [getAdapter, setCurrentTime, setIsPlaying, stopRAFLoop]);
-
-  const togglePlay = useCallback(() => {
-    if (usePlayerStore.getState().isPlaying) {
-      pause();
-    } else {
-      play();
-    }
-  }, [play, pause]);
-
-  const seek = useCallback(
-    (time: number) => {
-      const adapter = getAdapter();
-      if (!adapter) return;
-      adapter.seek(time);
-      liveTime.notify(time); // Direct DOM updates (playhead, timecode, progress) — no re-render
-      setCurrentTime(time); // sync store so Split/Delete have accurate time
-      stopRAFLoop();
-      // Only update store if state actually changes (avoids unnecessary re-renders)
-      if (usePlayerStore.getState().isPlaying) setIsPlaying(false);
-    },
-    [getAdapter, setCurrentTime, setIsPlaying, stopRAFLoop],
-  );
-
-  // Convert a runtime timeline message (from iframe postMessage) into TimelineElements
-  const processTimelineMessage = useCallback(
-    (data: { clips: ClipManifestClip[]; durationInFrames: number }) => {
-      if (!data.clips || data.clips.length === 0) {
-        return;
-      }
-
-      // Show root-level clips: no parentCompositionId, OR parent is a "phantom wrapper"
-      const clipCompositionIds = new Set(data.clips.map((c) => c.compositionId).filter(Boolean));
-      const filtered = data.clips.filter(
-        (clip) => !clip.parentCompositionId || !clipCompositionIds.has(clip.parentCompositionId),
-      );
-      const els: TimelineElement[] = filtered.map((clip) => {
-        const entry: TimelineElement = {
-          id: clip.id || clip.label || clip.tagName || "element",
-          tag: clip.tagName || clip.kind,
-          start: clip.start,
-          duration: clip.duration,
-          track: clip.track,
-        };
-        if (clip.assetUrl) entry.src = clip.assetUrl;
-        if (clip.kind === "composition" && clip.compositionId) {
-          // The bundler renames data-composition-src to data-composition-file
-          // after inlining, so the clip manifest may not have compositionSrc.
-          // Fall back to reading data-composition-file from the DOM.
-          let resolvedSrc = clip.compositionSrc;
-          let hostEl: Element | null = null;
-          if (!resolvedSrc) {
-            try {
-              const iframeDoc = iframeRef.current?.contentDocument;
-              hostEl =
-                iframeDoc?.querySelector(`[data-composition-id="${clip.compositionId}"]`) ?? null;
-              resolvedSrc =
-                hostEl?.getAttribute("data-composition-src") ??
-                hostEl?.getAttribute("data-composition-file") ??
-                null;
-            } catch {
-              /* cross-origin */
-            }
-          }
-          if (resolvedSrc) {
-            entry.compositionSrc = resolvedSrc;
-          } else if (hostEl) {
-            // Inline composition (no external file) — expose inner video for thumbnails
-            const innerVideo = hostEl.querySelector("video[src]");
-            if (innerVideo) {
-              entry.src = innerVideo.getAttribute("src") || undefined;
-              entry.tag = "video";
-            }
-          }
-        }
-        return entry;
-      });
-      // Don't downgrade: if we already have more elements with a longer duration,
-      // skip updates that would show fewer clips (transient runtime state).
-      const currentElements = usePlayerStore.getState().elements;
-      const currentDuration = usePlayerStore.getState().duration;
-      const rawDuration = data.durationInFrames / 30;
-      // Clamp non-finite or absurdly large durations — the runtime can emit
-      // Infinity when it detects a loop-inflated GSAP timeline without an
-      // explicit data-duration on the root composition.
-      const newDuration = Number.isFinite(rawDuration) && rawDuration < 7200 ? rawDuration : 0;
-      if (currentElements.length > els.length && newDuration <= currentDuration) {
-        return; // skip transient downgrade
-      }
-      setElements(els);
-      // Ensure duration covers the furthest clip end so fit-zoom shows everything
-      if (els.length > 0) {
-        const maxEnd = Math.max(...els.map((e) => e.start + e.duration));
-        const effectiveDur = Math.max(newDuration, maxEnd);
-        if (Number.isFinite(effectiveDur) && effectiveDur > currentDuration)
-          setDuration(effectiveDur);
-      }
-      if (els.length > 0) setTimelineReady(true);
-    },
-    [setElements, setTimelineReady, setDuration],
-  );
-
-  /**
-   * Scan the iframe DOM for composition hosts missing from the current
-   * timeline elements and add them.  The CDN runtime often fails to resolve
-   * element-reference starts (`data-start="intro"`) so composition hosts
-   * are silently dropped from `__clipManifest`.  This pass reads the DOM +
-   * GSAP timeline registry directly to fill the gaps.
-   */
-  const enrichMissingCompositions = useCallback(() => {
-    try {
-      const iframe = iframeRef.current;
-      const doc = iframe?.contentDocument;
-      const iframeWin = iframe?.contentWindow as IframeWindow | null;
-      if (!doc || !iframeWin) return;
-
-      const currentEls = usePlayerStore.getState().elements;
-      const existingIds = new Set(currentEls.map((e) => e.id));
-      const rootComp = doc.querySelector("[data-composition-id]");
-      const rootCompId = rootComp?.getAttribute("data-composition-id");
-      // Use [data-composition-id][data-start] — the composition loader strips
-      // data-composition-src after loading, so we can't rely on it.
-      const hosts = doc.querySelectorAll("[data-composition-id][data-start]");
-      const missing: TimelineElement[] = [];
-
-      hosts.forEach((host) => {
-        const el = host as HTMLElement;
-        const compId = el.getAttribute("data-composition-id");
-        if (!compId || compId === rootCompId) return;
-        if (existingIds.has(el.id) || existingIds.has(compId)) return;
-
-        // Resolve start: numeric or element-reference
-        const startAttr = el.getAttribute("data-start") ?? "0";
-        let start = parseFloat(startAttr);
-        if (isNaN(start)) {
-          const ref =
-            doc.getElementById(startAttr) ||
-            doc.querySelector(`[data-composition-id="${startAttr}"]`);
-          if (ref) {
-            const refStartAttr = ref.getAttribute("data-start") ?? "0";
-            let refStart = parseFloat(refStartAttr);
-            // Recursively resolve one level of reference for the ref's own start
-            if (isNaN(refStart)) {
-              const refRef =
-                doc.getElementById(refStartAttr) ||
-                doc.querySelector(`[data-composition-id="${refStartAttr}"]`);
-              const rrStart = parseFloat(refRef?.getAttribute("data-start") ?? "0") || 0;
-              const rrCompId = refRef?.getAttribute("data-composition-id");
-              const rrDur =
-                parseFloat(refRef?.getAttribute("data-duration") ?? "") ||
-                (rrCompId
-                  ? ((
-                      iframeWin.__timelines?.[rrCompId] as TimelineLike | undefined
-                    )?.duration?.() ?? 0)
-                  : 0);
-              refStart = rrStart + rrDur;
-            }
-            const refCompId = ref.getAttribute("data-composition-id");
-            const refDur =
-              parseFloat(ref.getAttribute("data-duration") ?? "") ||
-              (refCompId
-                ? ((iframeWin.__timelines?.[refCompId] as TimelineLike | undefined)?.duration?.() ??
-                  0)
-                : 0);
-            start = refStart + refDur;
-          } else {
-            start = 0;
-          }
-        }
-
-        // Resolve duration from data-duration or GSAP timeline
-        let dur = parseFloat(el.getAttribute("data-duration") ?? "");
-        if (isNaN(dur) || dur <= 0) {
-          dur = (iframeWin.__timelines?.[compId] as TimelineLike | undefined)?.duration?.() ?? 0;
-        }
-        if (!Number.isFinite(dur) || dur <= 0) return;
-        if (!Number.isFinite(start)) start = 0;
-
-        const trackStr = el.getAttribute("data-track-index");
-        const track = trackStr != null ? parseInt(trackStr, 10) : 0;
-        const compSrc =
-          el.getAttribute("data-composition-src") || el.getAttribute("data-composition-file");
-        const entry: TimelineElement = {
-          id: el.id || compId,
-          tag: el.tagName.toLowerCase(),
-          start,
-          duration: dur,
-          track: isNaN(track) ? 0 : track,
-        };
-        if (compSrc) {
-          entry.compositionSrc = compSrc;
-        } else {
-          // Inline composition — expose inner video for thumbnails
-          const innerVideo = el.querySelector("video[src]");
-          if (innerVideo) {
-            entry.src = innerVideo.getAttribute("src") || undefined;
-            entry.tag = "video";
-          }
-        }
-        missing.push(entry);
-      });
-
-      // Patch existing elements that are missing compositionSrc
-      let patched = false;
-      const updatedEls = currentEls.map((existing) => {
-        if (existing.compositionSrc) return existing;
-        // Find the matching DOM host by element id or composition id
-        const host =
-          doc.getElementById(existing.id) ??
-          doc.querySelector(`[data-composition-id="${existing.id}"]`);
-        if (!host) return existing;
-        const compSrc =
-          host.getAttribute("data-composition-src") || host.getAttribute("data-composition-file");
-        if (compSrc) {
-          patched = true;
-          return { ...existing, compositionSrc: compSrc };
-        }
-        return existing;
-      });
-
-      if (missing.length > 0 || patched) {
-        // Dedup: ensure no missing element duplicates an existing one
-        const finalIds = new Set(updatedEls.map((e) => e.id));
-        const dedupedMissing = missing.filter((m) => !finalIds.has(m.id));
-        setElements([...updatedEls, ...dedupedMissing]);
-        setTimelineReady(true);
-      }
-    } catch (err) {
-      console.warn("[useTimelinePlayer] enrichMissingCompositions failed", err);
-    }
-  }, [setElements, setTimelineReady]);
-
-  const onIframeLoad = useCallback(() => {
-    unmutePreviewMedia(iframeRef.current);
-
-    let attempts = 0;
-    const maxAttempts = 25;
-
-    if (probeIntervalRef.current) clearInterval(probeIntervalRef.current);
-
-    probeIntervalRef.current = setInterval(() => {
-      attempts++;
-      const adapter = getAdapter();
-      if (adapter && adapter.getDuration() > 0) {
-        clearInterval(probeIntervalRef.current);
-        adapter.pause();
-
-        const seekTo = pendingSeekRef.current;
-        pendingSeekRef.current = null;
-        const startTime = seekTo != null ? Math.min(seekTo, adapter.getDuration()) : 0;
-
-        adapter.seek(startTime);
-        const adapterDur = adapter.getDuration();
-        // Cap at 7200s (2h) to guard against loop-inflated GSAP timelines
-        if (Number.isFinite(adapterDur) && adapterDur > 0 && adapterDur < 7200)
-          setDuration(adapterDur);
-        setCurrentTime(startTime);
-        if (!isRefreshingRef.current) {
-          setTimelineReady(true);
-        }
-        isRefreshingRef.current = false;
-        setIsPlaying(false);
-
-        try {
-          const iframe = iframeRef.current;
-          const doc = iframe?.contentDocument;
-          const iframeWin = iframe?.contentWindow as IframeWindow | null;
-          if (doc && iframeWin) {
-            normalizePreviewViewport(doc, iframeWin);
-            autoHealMissingCompositionIds(doc);
-          }
-
-          // Try reading __clipManifest if already available (fast path)
-          const manifest = iframeWin?.__clipManifest;
-          if (manifest && manifest.clips.length > 0) {
-            processTimelineMessage(manifest);
-          }
-          // Enrich: fill in composition hosts the manifest missed
-          enrichMissingCompositions();
-
-          // Run DOM fallback if still no elements were populated
-          // (manifest may exist but all clips filtered out by parentCompositionId logic)
-          if (usePlayerStore.getState().elements.length === 0 && doc) {
-            // Fallback: parse data-start elements directly from DOM (raw HTML without runtime)
-            const els = parseTimelineFromDOM(doc, adapter.getDuration());
-            if (els.length > 0) {
-              setElements(els);
-              setTimelineReady(true);
-            }
-          }
-
-          // Final fallback for standalone composition previews: if still no
-          // elements, build timeline entries from the DOM inside the root
-          // composition. This ensures the timeline always shows content when
-          // viewing a single composition (where elements lack data-start).
-          if (usePlayerStore.getState().elements.length === 0 && doc) {
-            const rootComp = doc.querySelector("[data-composition-id]");
-            const rootDuration = adapter.getDuration();
-            if (rootComp && rootDuration > 0) {
-              const rootId = rootComp.getAttribute("data-composition-id") || "composition";
-              // Derive compositionSrc from the iframe URL for thumbnail rendering.
-              // URL pattern: /api/projects/{id}/preview/comp/{path}
-              const iframeSrc = iframe?.src || "";
-              const compPathMatch = iframeSrc.match(/\/preview\/comp\/(.+?)(?:\?|$)/);
-              const compositionSrc = compPathMatch
-                ? decodeURIComponent(compPathMatch[1])
-                : undefined;
-              // Always show the root composition as a single clip — guarantees
-              // the timeline is never empty when a valid composition is loaded.
-              setElements([
-                {
-                  id: rootId,
-                  tag: (rootComp as HTMLElement).tagName?.toLowerCase() || "div",
-                  start: 0,
-                  duration: rootDuration,
-                  track: 0,
-                  compositionSrc,
-                },
-              ]);
-              setTimelineReady(true);
-            }
-          }
-          // The runtime will also postMessage the full timeline after all compositions load.
-          // That message is handled by the window listener below, which will update elements
-          // with the complete data (including async-loaded compositions).
-        } catch (err) {
-          console.warn("[useTimelinePlayer] Could not read timeline elements from iframe", err);
-        }
-
-        return;
-      }
-      if (attempts >= maxAttempts) {
-        clearInterval(probeIntervalRef.current);
-        console.warn("Could not find __player, __timeline, or __timelines on iframe after 5s");
-      }
-    }, 200);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     getAdapter,
+    setIsPlaying,
+    startRAFLoop,
+    applyPlaybackRate,
+    applyPreviewAudioState,
+    stopRAFLoop,
+    stopReverseLoop,
+  ]);
+  const playBackward = useCallback(
+    (rate: number) => {
+      stopRAFLoop();
+      stopReverseLoop();
+      const adapter = getAdapter();
+      if (!adapter) return;
+      const duration = Math.max(0, adapter.getDuration());
+      const initialTime = adapter.getTime() <= 0 && duration > 0 ? duration : adapter.getTime();
+      adapter.pause();
+      if (initialTime !== adapter.getTime()) adapter.seek(initialTime);
+      const speed = Math.max(0.1, Math.min(4, rate));
+      applyPlaybackRate(speed);
+      applyPreviewAudioState();
+      let startTime = initialTime;
+      let startedAt = performance.now();
+
+      const tick = (now: number) => {
+        const elapsed = ((now - startedAt) / 1000) * speed;
+        let nextTime = startTime - elapsed;
+        const { inPoint, outPoint } = usePlayerStore.getState();
+        const rawLoopEnd = outPoint !== null ? Math.min(outPoint, duration) : duration;
+        const rawLoopStart = inPoint !== null ? inPoint : 0;
+        const loopEnd = rawLoopStart < rawLoopEnd ? rawLoopEnd : duration;
+        const loopStart = rawLoopStart < rawLoopEnd ? rawLoopStart : 0;
+        if (nextTime <= loopStart) {
+          if (usePlayerStore.getState().loopEnabled && duration > 0) {
+            startTime = loopEnd;
+            startedAt = now;
+            nextTime = loopEnd;
+          } else {
+            adapter.seek(loopStart);
+            liveTime.notify(loopStart);
+            setCurrentTime(loopStart);
+            setIsPlaying(false);
+            shuttleDirectionRef.current = null;
+            reverseRafRef.current = 0;
+            return;
+          }
+        }
+        adapter.seek(Math.max(0, nextTime));
+        liveTime.notify(Math.max(0, nextTime));
+        setIsPlaying(true);
+        reverseRafRef.current = requestAnimationFrame(tick);
+      };
+
+      setIsPlaying(true);
+      shuttleDirectionRef.current = "backward";
+      reverseRafRef.current = requestAnimationFrame(tick);
+    },
+    [
+      getAdapter,
+      setCurrentTime,
+      setIsPlaying,
+      applyPlaybackRate,
+      applyPreviewAudioState,
+      stopRAFLoop,
+      stopReverseLoop,
+    ],
+  );
+  const pause = useCallback(() => {
+    stopReverseLoop();
+    const adapter = getAdapter();
+    adapter?.pause();
+    if (adapter) stopPlayhead(adapter);
+    setIsPlaying(false);
+    shuttleDirectionRef.current = null;
+    shuttleSpeedIndexRef.current = 0;
+    stopRAFLoop();
+  }, [getAdapter, stopPlayhead, setIsPlaying, stopRAFLoop, stopReverseLoop]);
+  const seek = useCallback(
+    (time: number, options?: { keepPlaying?: boolean; follow?: boolean; settled?: boolean }) => {
+      const wasReverseShuttle = shuttleDirectionRef.current === "backward";
+      stopReverseLoop();
+      const adapter = getAdapter();
+      if (!adapter) {
+        pendingSeekRef.current = Math.max(0, time);
+        return false;
+      }
+      const duration = Math.max(0, adapter.getDuration());
+      const nextTime = clampToDuration(time, duration);
+      const keepPlaying = options?.keepPlaying === true;
+      const { playLocked, isPlaying: storeWasPlaying } = usePlayerStore.getState();
+      const shouldResumeAfterSeek = shouldResumeForwardPlaybackAfterSeek({
+        keepPlaying,
+        wasReverseShuttle,
+        storeWasPlaying,
+        duration,
+        nextTime,
+        playLocked,
+      });
+      adapter.seek(nextTime, options);
+      publishSeek(nextTime, options); // Direct DOM updates (playhead, timecode, progress) — no re-render
+      setCurrentTime(nextTime); // sync store so Split/Delete have accurate time
+      if (!keepPlaying && !playLocked) scrubMusicAtSeek(iframeRef.current, nextTime);
+      if (shouldResumeAfterSeek) {
+        stopRAFLoop();
+        applyPlaybackRate(usePlayerStore.getState().playbackRate);
+        applyPreviewAudioState();
+        adapter.play();
+        setIsPlaying(true);
+        shuttleDirectionRef.current = "forward";
+        shuttleSpeedIndexRef.current = 0;
+        startRAFLoop();
+      } else if (shouldStopAfterSeek({ keepPlaying, wasReverseShuttle })) {
+        stopRAFLoop();
+        if (usePlayerStore.getState().isPlaying) setIsPlaying(false);
+        shuttleDirectionRef.current = null;
+        shuttleSpeedIndexRef.current = 0;
+      }
+      return true;
+    },
+    [
+      getAdapter,
+      pendingSeekRef,
+      setCurrentTime,
+      setIsPlaying,
+      startRAFLoop,
+      stopRAFLoop,
+      stopReverseLoop,
+      applyPlaybackRate,
+      applyPreviewAudioState,
+      shuttleDirectionRef,
+      shuttleSpeedIndexRef,
+    ],
+  );
+
+  useEffect(
+    () =>
+      usePlayerStore.subscribe((state, prev) => {
+        if (state.playLocked && !prev.playLocked && state.isPlaying) pause();
+      }),
+    [pause],
+  );
+  useEffect(() => {
+    return usePlayerStore.subscribe((state, prev) => {
+      if (state.requestedSeekTime !== null && state.requestedSeekTime !== prev.requestedSeekTime) {
+        seek(state.requestedSeekTime);
+        usePlayerStore.getState().clearSeekRequest();
+      }
+      // Play or stop from outside the loop — the FX rack auditioning a preset
+      // while paused, which is silent otherwise. `returnTo` puts the playhead
+      // back where the request found it: hovering is not an edit.
+      const request = state.playbackRequest;
+      if (request && request.nonce !== prev.playbackRequest?.nonce) {
+        if (request.playing) play();
+        else {
+          pause();
+          if (request.returnTo !== null) seek(request.returnTo, { follow: false });
+        }
+        usePlayerStore.getState().clearPlaybackRequest();
+      }
+    });
+  }, [seek, play, pause]);
+  useEffect(() => subscribePreviewFrame(getAdapter), [getAdapter]);
+  const { playbackKeyDownRef, playbackKeyUpRef, attachIframeShortcutListeners, togglePlay } =
+    usePlaybackKeyboard({
+      iframeRef,
+      shuttleDirectionRef,
+      shuttleSpeedIndexRef,
+      iframeShortcutCleanupRef,
+      getAdapter,
+      play,
+      playBackward,
+      pause,
+      seek,
+    });
+
+  const {
+    processTimelineMessageRef,
+    enrichMissingCompositionsRef,
+    onIframeLoad,
+    cancelPendingLoad,
+  } = useTimelineSyncCallbacks({
+    iframeRef,
+    probeIntervalRef,
+    pendingSeekRef,
+    isRefreshingRef,
+    getAdapter,
+    syncTimelineElements,
     setDuration,
     setCurrentTime,
-    setTimelineReady,
+    requestTimelineReady,
     setIsPlaying,
-    processTimelineMessage,
-    enrichMissingCompositions,
-  ]);
+    attachIframeShortcutListeners,
+    applyPreviewAudioState,
+  });
 
-  /** Save the current playback time so the next onIframeLoad restores it. */
+  // Full-reload edits load behind a hidden shadow iframe (useShadowPreviewReload.ts).
+  const {
+    previewSlots,
+    onShadowIframeLoad,
+    onShadowReadyChange,
+    onShadowError,
+    setShadowIframeNode,
+    beginShadowReload,
+    resetPreviewSlots,
+    previewGeneration,
+    onLiveLoaded,
+  } = useShadowPreviewReload({
+    iframeRef,
+    getAdapter,
+    pendingSeekRef,
+    isRefreshingRef,
+    syncTimelineElements,
+    setDuration,
+    setCurrentTime,
+    requestTimelineReady,
+    setIsPlaying,
+    attachIframeShortcutListeners,
+    applyPreviewAudioState,
+    onPromoted: onShadowPromoted,
+    onReloadFailed: onPreviewReloadFailed,
+    holdStill: holdPreviewStill,
+    beforePromote: beforePreviewShown,
+    handOverPlayback: (time, playing) => {
+      // keepPlaying: move the playhead without the paused-seek audio scrub.
+      seek(time, { keepPlaying: true, follow: false });
+      const adapter = getAdapter();
+      // An edit that cut the film short of the live time stops it at the new end, as playback does.
+      if (playing && adapter && adapter.getTime() < adapter.getDuration()) play();
+    },
+  });
+
   const saveSeekPosition = useCallback(() => {
-    const adapter = getAdapter();
-    pendingSeekRef.current = adapter
-      ? adapter.getTime()
-      : (usePlayerStore.getState().currentTime ?? 0);
+    // Never DEGRADE the saved position. Overlapping reloads (e.g. an external
+    // file drop = upload reload + insert reload back-to-back) call this while
+    // the iframe from the FIRST reload is mid-teardown: getAdapter() can still
+    // return that dying document's adapter, whose getTime() reads 0 — and the
+    // store's currentTime can lag the visual playhead. Overwriting the
+    // still-unconsumed pendingSeek with either value is exactly how the
+    // playhead used to end up at 0 after a Finder drop (verified live via a
+    // currentTime write-trace). So: while a refresh is already in flight and a
+    // save exists, keep it; otherwise trust the live adapter, then the store.
+    const refreshInFlight = isRefreshingRef.current && pendingSeekRef.current != null;
+    if (!refreshInFlight) {
+      const adapter = getAdapter();
+      if (adapter) {
+        pendingSeekRef.current = adapter.getTime();
+      } else if (pendingSeekRef.current == null) {
+        pendingSeekRef.current = usePlayerStore.getState().currentTime ?? 0;
+      }
+    }
     isRefreshingRef.current = true;
+    // Forward playback runs on in the live frame; the promotion hands it to the new document.
+    const keepPlaying =
+      usePlayerStore.getState().isPlaying && shuttleDirectionRef.current !== "backward";
+    stopReverseLoop();
+    if (keepPlaying) return true;
     stopRAFLoop();
     setIsPlaying(false);
-  }, [getAdapter, stopRAFLoop, setIsPlaying]);
-
+    return false;
+  }, [getAdapter, stopRAFLoop, setIsPlaying, stopReverseLoop]);
+  const reloadWholeFilm = useCallback(
+    (url: string) => {
+      // The old iframe is no longer navigated away, so stop its playback (and audio) here.
+      if (!saveSeekPosition()) getAdapter()?.pause();
+      // The live iframe is never hidden; the reload loads in a shadow and is promoted once painted.
+      beginShadowReload(url);
+    },
+    [saveSeekPosition, getAdapter, beginShadowReload],
+  );
+  const refreshGenRef = useRef(0);
+  const swapCancelRef = useRef<AbortController | null>(null);
   const refreshPlayer = useCallback(() => {
     const iframe = iframeRef.current;
     if (!iframe) return;
-
-    saveSeekPosition();
-
-    const src = iframe.src;
-    const url = new URL(src, window.location.origin);
+    swapCancelRef.current?.abort(supersededByNewerEdit());
+    const cancel = new AbortController();
+    swapCancelRef.current = cancel;
+    logReload("refreshPlayer", () => ({ stack: new Error("refreshPlayer").stack }));
+    const url = new URL(iframe.src, window.location.origin);
     url.searchParams.set("_t", String(Date.now()));
-    iframe.src = url.toString();
-  }, [saveSeekPosition]);
+    applyPreviewVariablesToUrl(url);
+    const gen = ++refreshGenRef.current;
+    const slot = previewGeneration();
+    // A newer edit, or anything replacing the live preview (a reload, a composition switch), wins.
+    const isCurrent = () => gen === refreshGenRef.current && slot === previewGeneration();
+    const swap = sceneSwapFor(iframe);
+    const gestureDoc = gestureDocumentOf(iframe);
+    const swapWouldReplaceGestureNode = !!gestureDoc && isStudioManualEditGestureLiveIn(gestureDoc);
+    if (!swap || isRefreshingRef.current || swapWouldReplaceGestureNode)
+      return reloadWholeFilm(url.toString());
+    swapFreshly(swap, url, isCurrent, cancel.signal, reloadWholeFilm);
+  }, [reloadWholeFilm, previewGeneration]);
+  const pauseRef = useRef(pause);
+  pauseRef.current = pause;
 
-  const togglePlayRef = useRef(togglePlay);
-  togglePlayRef.current = togglePlay;
-  const getAdapterRef = useRef(getAdapter);
-  getAdapterRef.current = getAdapter;
-  const processTimelineMessageRef = useRef(processTimelineMessage);
-  processTimelineMessageRef.current = processTimelineMessage;
-  const enrichMissingCompositionsRef = useRef(enrichMissingCompositions);
-  enrichMissingCompositionsRef.current = enrichMissingCompositions;
+  usePreviewQualityForwarding(iframeRef);
 
   useMountEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code === "Space" && e.target === document.body) {
-        e.preventDefault();
-        togglePlayRef.current();
-      }
-    };
+    const handleWindowKeyDown = (e: KeyboardEvent) => playbackKeyDownRef.current(e);
+    const handleWindowKeyUp = (e: KeyboardEvent) => playbackKeyUpRef.current(e);
 
-    // Listen for timeline messages from the iframe runtime.
-    // The runtime sends this AFTER all external compositions load,
-    // so we get the complete clip list (not just the first few).
-    const handleMessage = (e: MessageEvent) => {
-      const data = e.data;
-      // Only process messages from the main preview iframe — ignore MediaPanel/ClipThumbnail iframes
-      const ourIframe = iframeRef.current;
-      if (e.source && ourIframe && e.source !== ourIframe.contentWindow) {
-        return;
-      }
-      // Also handle the runtime's state message which includes timeline data
-      if (data?.source === "hf-preview" && data?.type === "state") {
-        // State message means the runtime is alive — check for elements
-        try {
-          if (usePlayerStore.getState().elements.length === 0) {
-            const iframeWin = ourIframe?.contentWindow as IframeWindow | null;
-            const manifest = iframeWin?.__clipManifest;
-            if (manifest && manifest.clips.length > 0) {
-              processTimelineMessageRef.current(manifest);
-            }
-          }
-          // Always try to enrich — timelines may have registered since the last check
-          enrichMissingCompositionsRef.current();
-        } catch (err) {
-          console.warn("[useTimelinePlayer] Could not read clip manifest from iframe", err);
-        }
-      }
-      if (data?.source === "hf-preview" && data?.type === "timeline" && Array.isArray(data.clips)) {
-        processTimelineMessageRef.current(data);
-        // Fill in composition hosts the manifest missed (element-reference starts)
-        enrichMissingCompositionsRef.current();
-        // Update duration only if the new value is longer (don't downgrade during generation)
-        if (data.durationInFrames > 0 && Number.isFinite(data.durationInFrames)) {
-          const fps = 30;
-          const dur = data.durationInFrames / fps;
-          const currentDur = usePlayerStore.getState().duration;
-          if (dur > currentDur) usePlayerStore.getState().setDuration(dur);
-        }
-        // If manifest produced 0 elements after filtering, try DOM fallback
-        if (usePlayerStore.getState().elements.length === 0) {
-          try {
-            const doc = ourIframe?.contentDocument;
-            const adapter = getAdapter();
-            if (doc && adapter) {
-              const els = parseTimelineFromDOM(doc, adapter.getDuration());
-              if (els.length > 0) {
-                setElements(els);
-                setTimelineReady(true);
-              }
-            }
-          } catch (err) {
-            console.warn(
-              "[useTimelinePlayer] Could not read timeline elements on navigate (cross-origin)",
-              err,
-            );
-          }
-        }
-      }
-    };
+    const handleMessage = createPreviewMessageHandler({
+      iframeRef,
+      processTimelineMessageRef,
+      enrichMissingCompositionsRef,
+      lastTimelineMessageRef,
+    });
 
-    // Pause video when tab loses focus (user switches away)
     const handleVisibilityChange = () => {
-      if (document.hidden && usePlayerStore.getState().isPlaying) {
-        const adapter = getAdapterRef.current?.();
-        if (adapter) {
-          adapter.pause();
-          setIsPlaying(false);
-          stopRAFLoop();
-        }
-      }
+      if (document.hidden && usePlayerStore.getState().isPlaying) pauseRef.current();
     };
 
-    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleWindowKeyDown, true);
+    window.addEventListener("keyup", handleWindowKeyUp, true);
     window.addEventListener("message", handleMessage);
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
-      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keydown", handleWindowKeyDown, true);
+      window.removeEventListener("keyup", handleWindowKeyUp, true);
+      iframeShortcutCleanupRef.current?.();
+      iframeShortcutCleanupRef.current = null;
       window.removeEventListener("message", handleMessage);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       stopRAFLoop();
-      if (probeIntervalRef.current) clearInterval(probeIntervalRef.current);
-      // Don't reset() on cleanup — preserve timeline elements across iframe refreshes
-      // to prevent blink. New data will replace old when the iframe reloads.
+      stopReverseLoop();
+      stopScrubPreviewAudio();
+      releaseStaticSeekCache(staticSeekAdapterRef, staticSeekWarnedRef);
+      cancelPendingLoad();
     };
   });
 
-  /** Reset the player store (elements, duration, etc.) — call when switching sessions. */
   const resetPlayer = useCallback(() => {
     stopRAFLoop();
-    if (probeIntervalRef.current) clearInterval(probeIntervalRef.current);
+    stopReverseLoop();
+    cancelPendingLoad();
     usePlayerStore.getState().reset();
-  }, [stopRAFLoop]);
+  }, [stopRAFLoop, stopReverseLoop, cancelPendingLoad]);
+
+  useEffect(() => {
+    return usePlayerStore.subscribe((state, prev) => {
+      const playbackRateChanged = state.playbackRate !== prev.playbackRate;
+      const audioMutedChanged = state.audioMuted !== prev.audioMuted;
+      const audioVolumeChanged = state.audioVolume !== prev.audioVolume;
+      if (!playbackRateChanged && !audioMutedChanged && !audioVolumeChanged) return;
+
+      if (playbackRateChanged) {
+        applyPlaybackRate(state.playbackRate);
+      }
+      applyPreviewAudioState();
+    });
+  }, [applyPlaybackRate, applyPreviewAudioState]);
+
+  const onLiveIframeLoad = useCallback(
+    (context?: number) => {
+      onIframeLoad(context);
+      onLiveLoaded();
+    },
+    [onIframeLoad, onLiveLoaded],
+  );
 
   return {
     iframeRef,
@@ -813,9 +583,15 @@ export function useTimelinePlayer() {
     pause,
     togglePlay,
     seek,
-    onIframeLoad,
+    onIframeLoad: onLiveIframeLoad,
     refreshPlayer,
     saveSeekPosition,
     resetPlayer,
+    previewSlots,
+    onShadowIframeLoad,
+    onShadowReadyChange,
+    onShadowError,
+    setShadowIframeNode,
+    resetPreviewSlots,
   };
 }

@@ -4,7 +4,7 @@
   "type": "hyperframes:block",
   "title": "Dissolve Transitions",
   "description": "Showcase of dissolve and fade transitions",
-  "tags": ["transition", "showcase"],
+  "tags": ["transition", "showcase", "crossfade"],
   "dimensions": {
     "width": 1920,
     "height": 1080
@@ -16,5 +16,9 @@
       "target": "compositions/transitions-dissolve.html",
       "type": "hyperframes:composition"
     }
-  ]
+  ],
+  "preview": {
+    "video": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/transitions-dissolve.mp4",
+    "poster": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/transitions-dissolve.png"
+  }
 }

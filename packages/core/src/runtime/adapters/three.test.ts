@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createThreeAdapter } from "./three";
+import { resetSeekDispatchState } from "./seek-dispatch";
 
 const threeWindow = window as Window & { __hfThreeTime?: number };
 
 describe("three adapter", () => {
   beforeEach(() => {
     delete threeWindow.__hfThreeTime;
+    resetSeekDispatchState();
   });
 
   it("has correct name", () => {
@@ -60,5 +62,15 @@ describe("three adapter", () => {
   it("discover is a no-op", () => {
     const adapter = createThreeAdapter();
     expect(() => adapter.discover()).not.toThrow();
+  });
+
+  it("defers hf-seek dispatch when deferSeekEvent is true while still updating __hfThreeTime", () => {
+    const adapter = createThreeAdapter();
+    const handler = vi.fn();
+    window.addEventListener("hf-seek", handler);
+    adapter.seek({ time: 3.5, deferSeekEvent: true });
+    window.removeEventListener("hf-seek", handler);
+    expect(threeWindow.__hfThreeTime).toBe(3.5);
+    expect(handler).not.toHaveBeenCalled();
   });
 });

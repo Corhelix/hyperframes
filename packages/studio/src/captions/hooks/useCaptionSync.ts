@@ -1,7 +1,16 @@
 import { useCallback, useRef } from "react";
 import { useCaptionStore } from "../store";
 import { useMountEffect } from "../../hooks/useMountEffect";
+import { trackEvent } from "../../telemetry/client";
 import type { CaptionStyle } from "../types";
+import type { useProjectFileWriter } from "../../hooks/useProjectFileWriter";
+import { StudioSaveHttpError } from "../../utils/studioSaveDiagnostics";
+
+const OVERRIDES_FILE = "caption-overrides.json";
+type CaptionFiles = Pick<
+  ReturnType<typeof useProjectFileWriter>,
+  "readOptionalProjectFile" | "writeProjectFile"
+>;
 
 interface CaptionOverrideEntry {
   wordId?: string;
@@ -58,27 +67,49 @@ function buildOverrides(model: {
  * Auto-saves caption overrides to caption-overrides.json on every model change.
  * Also provides loadOverrides for reading existing overrides on edit mode entry.
  */
-export function useCaptionSync(projectId: string | null) {
-  const projectIdRef = useRef(projectId);
-  projectIdRef.current = projectId;
+export function useCaptionSync(files: CaptionFiles) {
+  const filesRef = useRef(files);
+  filesRef.current = files;
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Flag to suppress auto-save during loadOverrides
   const suppressSaveRef = useRef(false);
 
+  // True while an edit is debounced or a PUT is in flight — guards tab close.
+  const pendingRef = useRef(false);
+  // Bumped on every new edit: a PUT's success may only clear the pending flag
+  // when no newer edit re-armed the debounce while it was in flight.
+  const editSeqRef = useRef(0);
+
   const save = useCallback(() => {
     const state = useCaptionStore.getState();
-    if (!state.model || !state.sourceFilePath || !state.isEditMode) return;
-    const pid = projectIdRef.current;
-    if (!pid) return;
-
-    const overrides = buildOverrides(state.model);
-
-    fetch(`/api/projects/${pid}/files/${encodeURIComponent("caption-overrides.json")}`, {
-      method: "PUT",
-      headers: { "Content-Type": "text/plain" },
-      body: JSON.stringify(overrides, null, 2),
-    }).catch((err) => console.warn("[captions] auto-save failed:", err));
+    // Note: deliberately no isEditMode guard — exiting caption mode (or any
+    // path that fires the flush) must still write the last edits; the model
+    // survives exit, and after a store reset it is null anyway.
+    if (!state.model || !state.sourceFilePath) {
+      pendingRef.current = false;
+      return;
+    }
+    const seqAtSave = editSeqRef.current;
+    filesRef.current
+      .writeProjectFile(OVERRIDES_FILE, JSON.stringify(buildOverrides(state.model), null, 2))
+      .then(() => {
+        // A newer edit may have re-armed the debounce while this save was in
+        // flight — its beforeunload/unmount flush still needs pending=true.
+        if (editSeqRef.current === seqAtSave) pendingRef.current = false;
+        const s = useCaptionStore.getState();
+        if (s.syncError) s.setSyncError(null);
+      })
+      .catch((error: unknown) => {
+        // Caption auto-save is a data-loss path: surface it to the user, not
+        // just telemetry. pendingRef stays true so beforeunload still warns.
+        trackEvent("studio_caption_autosave_failed", {
+          error_name: error instanceof Error ? error.name : typeof error,
+          error: String(error),
+        });
+        const held = error instanceof StudioSaveHttpError && error.heldFile ? error.message : null;
+        useCaptionStore.getState().setSyncError(held ?? "Caption changes couldn't be saved");
+      });
   }, []);
 
   // Auto-save on model changes with 800ms debounce
@@ -96,45 +127,73 @@ export function useCaptionSync(projectId: string | null) {
       }
 
       if (debounceRef.current) clearTimeout(debounceRef.current);
+      pendingRef.current = true;
+      editSeqRef.current++;
       debounceRef.current = setTimeout(save, 800);
     });
 
+    // Warn before the tab closes while an edit is unsaved.
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!pendingRef.current) return;
+      // Flush best-effort, then let the browser show its confirm.
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+        save();
+      }
+      e.preventDefault();
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+
+    // Let the caption error banner retry the save directly.
+    useCaptionStore.getState().setRetrySave(save);
+
     return () => {
       unsub();
-      if (debounceRef.current) clearTimeout(debounceRef.current);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      // Flush instead of discarding — clearTimeout alone drops the final edits.
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+        if (pendingRef.current) save();
+      }
+      useCaptionStore.getState().setRetrySave(null);
     };
   });
 
   const loadOverrides = useCallback(async () => {
     const state = useCaptionStore.getState();
     if (!state.model || !state.sourceFilePath) return;
-    const pid = projectIdRef.current;
-    if (!pid) return;
+    let content: string;
+    try {
+      content = await filesRef.current.readOptionalProjectFile(OVERRIDES_FILE);
+    } catch {
+      return; // network failure fetching an optional file — nothing to restore
+    }
+    if (!content) return;
 
     try {
-      const res = await fetch(
-        `/api/projects/${pid}/files/${encodeURIComponent("caption-overrides.json")}`,
-      );
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data.content) return;
-
-      const overrides: CaptionOverrideEntry[] = JSON.parse(data.content);
-      if (!Array.isArray(overrides)) return;
+      const overrides: CaptionOverrideEntry[] = JSON.parse(content);
+      if (!Array.isArray(overrides)) throw new Error("not an array");
 
       const model = state.model;
       const allSegIds: string[] = [];
+      const segIdByWordId = new Map<string, string>();
       for (const groupId of model.groupOrder) {
         const group = model.groups.get(groupId);
         if (!group) continue;
         for (const segId of group.segmentIds) {
           allSegIds.push(segId);
+          const seg = model.segments.get(segId);
+          if (seg?.wordId) segIdByWordId.set(seg.wordId, segId);
         }
       }
 
       const newSegments = new Map(model.segments);
       for (const override of overrides) {
-        const segId = allSegIds[override.wordIndex];
+        const segId =
+          (override.wordId ? segIdByWordId.get(override.wordId) : undefined) ??
+          allSegIds[override.wordIndex];
         if (!segId) continue;
         const seg = newSegments.get(segId);
         if (!seg) continue;
@@ -160,7 +219,10 @@ export function useCaptionSync(projectId: string | null) {
       suppressSaveRef.current = true;
       useCaptionStore.getState().setModel({ ...model, segments: newSegments });
     } catch {
-      // No overrides file
+      // File exists but is unreadable — previous edits would silently not load.
+      useCaptionStore
+        .getState()
+        .setSyncError("caption-overrides.json is corrupt, so earlier caption edits didn't load");
     }
   }, []);
 

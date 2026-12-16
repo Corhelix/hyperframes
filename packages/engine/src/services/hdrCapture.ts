@@ -19,10 +19,20 @@
  * Performance: ~6 fps at 1080x1920 via base64 transfer.
  */
 
+import { withHyperframesBrowserMarker } from "@hyperframes/core/browser-marker";
+import { buildChromeLaunchEnv } from "@hyperframes/core/chrome-env";
 import type { Page, Browser, PuppeteerNode } from "puppeteer-core";
-import { existsSync, readdirSync } from "fs";
-import { join } from "path";
-import { homedir } from "os";
+import {
+  absorbBrowserPipeErrors,
+  resolveFullChromePath,
+  ownedLaunchOptions,
+} from "./browserManager.js";
+import { openPage } from "./openPage.js";
+import {
+  chromeSandboxArgs,
+  chromeSandboxEnabled,
+  launchWithChromeSandboxFallback,
+} from "@hyperframes/core/chrome-sandbox";
 
 // ── PQ (SMPTE 2084) OETF ─────────────────────────────────────────────────────
 
@@ -158,46 +168,6 @@ export async function initHdrReadback(page: Page, width: number, height: number)
 
 // ── HDR frame conversion ──────────────────────────────────────────────────────
 
-/**
- * Convert raw rgba64le pixels (from FFmpeg) to a base64 string for FFmpeg encoding.
- *
- * For HLG sources: the pixel values are already HLG-encoded. We pass them through
- * as-is (normalized to 16-bit) and tag the output as HLG. No OETF conversion needed —
- * the HLG signal values ARE the correct encoding. Converting to linear and back to
- * PQ produces worse results because every viewer's PQ→display tone-mapping differs
- * from its HLG→display tone-mapping.
- *
- * The WebGPU round-trip is skipped for pass-through — the pixels go directly from
- * FFmpeg extraction to FFmpeg encoding. WebGPU is only needed when transforms
- * (scale, rotate, opacity from GSAP) must be applied to the HDR pixels.
- */
-export function convertHdrFrameToRgb48le(
-  rawRgba64le: Buffer,
-  width: number,
-  height: number,
-): Buffer {
-  const input = new Uint16Array(
-    rawRgba64le.buffer,
-    rawRgba64le.byteOffset,
-    rawRgba64le.byteLength / 2,
-  );
-
-  // Convert RGBA → RGB (drop alpha) for rgb48le output
-  const output = Buffer.alloc(width * height * 6);
-
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const srcIdx = (y * width + x) * 4;
-      const dstIdx = (y * width + x) * 6;
-      output.writeUInt16LE(input[srcIdx] ?? 0, dstIdx);
-      output.writeUInt16LE(input[srcIdx + 1] ?? 0, dstIdx + 2);
-      output.writeUInt16LE(input[srcIdx + 2] ?? 0, dstIdx + 4);
-    }
-  }
-
-  return output;
-}
-
 // ── Frame upload + readback ───────────────────────────────────────────────────
 
 /**
@@ -259,40 +229,6 @@ export function float16ToPqRgb(
 
 // ── Chrome launch ─────────────────────────────────────────────────────────────
 
-function resolveHeadedChromePath(): string | undefined {
-  const baseDir = join(homedir(), ".cache", "puppeteer", "chrome");
-  if (!existsSync(baseDir)) return undefined;
-  const versions = readdirSync(baseDir).sort().reverse();
-  for (const version of versions) {
-    const candidates = [
-      join(
-        baseDir,
-        version,
-        "chrome-mac-arm64",
-        "Google Chrome for Testing.app",
-        "Contents",
-        "MacOS",
-        "Google Chrome for Testing",
-      ),
-      join(
-        baseDir,
-        version,
-        "chrome-mac-x64",
-        "Google Chrome for Testing.app",
-        "Contents",
-        "MacOS",
-        "Google Chrome for Testing",
-      ),
-      join(baseDir, version, "chrome-linux64", "chrome"),
-      join(baseDir, version, "chrome-win64", "chrome.exe"),
-    ];
-    for (const binary of candidates) {
-      if (existsSync(binary)) return binary;
-    }
-  }
-  return undefined;
-}
-
 /**
  * Launch a headed Chrome browser with WebGPU enabled.
  */
@@ -314,30 +250,39 @@ export async function launchHdrBrowser(
   }
   if (!ppt) throw new Error("Neither puppeteer nor puppeteer-core found");
 
-  const chromePath = resolveHeadedChromePath();
+  const chromePath = resolveFullChromePath();
   if (!chromePath) {
     throw new Error(
-      "[HDR] No Chrome binary found. Install: npx @puppeteer/browsers install chrome@stable",
+      "[HDR] Name a full Chrome in HYPERFRAMES_BROWSER_PATH: HDR capture does not start a cached browser.",
     );
   }
 
-  const browser = await ppt.launch({
-    headless: false,
-    executablePath: chromePath,
-    args: buildHdrChromeArgs(width, height),
-  });
+  const launcher = ppt;
+  const browser = await launchWithChromeSandboxFallback(buildHdrChromeArgs(width, height), (args) =>
+    launcher.launch({
+      ...ownedLaunchOptions(),
+      headless: false,
+      executablePath: chromePath,
+      env: buildChromeLaunchEnv(),
+      args: withHyperframesBrowserMarker(args),
+    }),
+  );
+  absorbBrowserPipeErrors(browser);
 
-  const page = await browser.newPage();
+  const page = await openPage(browser);
   await page.setViewport({ width, height });
 
   return { browser, page };
 }
 
-export function buildHdrChromeArgs(width: number, height: number): string[] {
+export function buildHdrChromeArgs(
+  width: number,
+  height: number,
+  sandbox = chromeSandboxEnabled(),
+): string[] {
   return [
     "--enable-unsafe-webgpu",
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
+    ...chromeSandboxArgs(sandbox),
     "--window-position=-10000,-10000",
     `--window-size=${width},${height}`,
     "--disable-background-timer-throttling",
@@ -348,7 +293,7 @@ export function buildHdrChromeArgs(width: number, height: number): string[] {
     "--disable-component-update",
     "--disable-default-apps",
     "--disable-sync",
-    "--no-zygote",
     "--force-gpu-mem-available-mb=4096",
+    "--autoplay-policy=no-user-gesture-required",
   ];
 }

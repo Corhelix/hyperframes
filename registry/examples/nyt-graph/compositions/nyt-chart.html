@@ -95,7 +95,7 @@
 
       [data-composition-id="nyt-chart"] .subtitle {
         font-size: 16px;
-        color: #d4d4d4;
+        color: #737373;
         margin: 8px 0 16px 0;
         clip-path: inset(0 100% 0 0);
         white-space: nowrap;
@@ -141,7 +141,7 @@
         bottom: 0;
         left: 0;
         font-size: 11px;
-        color: #999;
+        color: #737373;
         opacity: 0;
       }
 
@@ -178,13 +178,8 @@
     </style>
 
     <script>
-      (function initChart() {
-        // Wait for DOM — the runtime may not have cloned the template content yet
+      (function () {
         const svg = document.querySelector(`[data-composition-id="nyt-chart"] .chart-svg`);
-        if (!svg) {
-          setTimeout(initChart, 50);
-          return;
-        }
         const tl = gsap.timeline({ paused: true });
 
         // Data

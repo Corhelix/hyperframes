@@ -1,12 +1,16 @@
 import { vertSrc } from "./shaders/common.js";
 
-export const WIDTH = 1920;
-export const HEIGHT = 1080;
+export const DEFAULT_WIDTH = 1920;
+export const DEFAULT_HEIGHT = 1080;
 
-export function createContext(canvas: HTMLCanvasElement): WebGLRenderingContext | null {
+export function createContext(
+  canvas: HTMLCanvasElement,
+  width: number = DEFAULT_WIDTH,
+  height: number = DEFAULT_HEIGHT,
+): WebGLRenderingContext | null {
   const gl = canvas.getContext("webgl", { preserveDrawingBuffer: true });
   if (!gl) return null;
-  gl.viewport(0, 0, WIDTH, HEIGHT);
+  gl.viewport(0, 0, width, height);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
   return gl as WebGLRenderingContext;
 }
@@ -19,8 +23,6 @@ export function setupQuad(gl: WebGLRenderingContext): WebGLBuffer {
   return buf;
 }
 
-let cachedVertexShader: WebGLShader | null = null;
-
 function compileShader(gl: WebGLRenderingContext, src: string, type: number): WebGLShader {
   const s = gl.createShader(type);
   if (!s) throw new Error("[HyperShader] Failed to create shader");
@@ -32,19 +34,41 @@ function compileShader(gl: WebGLRenderingContext, src: string, type: number): We
   return s;
 }
 
-export function createProgram(gl: WebGLRenderingContext, fragSrc: string): WebGLProgram {
-  if (!cachedVertexShader) {
-    cachedVertexShader = compileShader(gl, vertSrc, gl.VERTEX_SHADER);
-  }
+function linkProgram(
+  gl: WebGLRenderingContext,
+  vertexShader: WebGLShader,
+  fragSrc: string,
+): WebGLProgram {
   const p = gl.createProgram();
   if (!p) throw new Error("[HyperShader] Failed to create program");
-  gl.attachShader(p, cachedVertexShader);
-  gl.attachShader(p, compileShader(gl, fragSrc, gl.FRAGMENT_SHADER));
+  const fragmentShader = compileShader(gl, fragSrc, gl.FRAGMENT_SHADER);
+  gl.attachShader(p, vertexShader);
+  gl.attachShader(p, fragmentShader);
   gl.linkProgram(p);
+  gl.deleteShader(fragmentShader);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-    throw new Error(`[HyperShader] Program link: ${gl.getProgramInfoLog(p) || "unknown"}`);
+    const log = gl.getProgramInfoLog(p) || "unknown";
+    gl.deleteProgram(p);
+    throw new Error(`[HyperShader] Program link: ${log}`);
   }
   return p;
+}
+
+export function createProgram(gl: WebGLRenderingContext, fragSrc: string): WebGLProgram {
+  return createProgramWithVertex(gl, vertSrc, fragSrc);
+}
+
+export function createProgramWithVertex(
+  gl: WebGLRenderingContext,
+  vertexSrc: string,
+  fragSrc: string,
+): WebGLProgram {
+  const vertexShader = compileShader(gl, vertexSrc, gl.VERTEX_SHADER);
+  try {
+    return linkProgram(gl, vertexShader, fragSrc);
+  } finally {
+    gl.deleteShader(vertexShader);
+  }
 }
 
 export interface AccentColors {
@@ -52,6 +76,12 @@ export interface AccentColors {
   dark: [number, number, number];
   bright: [number, number, number];
 }
+
+export const DEFAULT_ACCENT_COLORS: AccentColors = {
+  accent: [1, 0.6, 0.2],
+  dark: [0.4, 0.15, 0],
+  bright: [1, 0.85, 0.5],
+};
 
 interface ProgramLocations {
   from: WebGLUniformLocation | null;
@@ -90,7 +120,9 @@ export function renderShader(
   texFrom: WebGLTexture,
   texTo: WebGLTexture,
   progress: number,
-  colors?: AccentColors,
+  colors: AccentColors = DEFAULT_ACCENT_COLORS,
+  width: number = DEFAULT_WIDTH,
+  height: number = DEFAULT_HEIGHT,
 ): void {
   const loc = getLocations(gl, prog);
   gl.useProgram(prog);
@@ -101,12 +133,10 @@ export function renderShader(
   gl.bindTexture(gl.TEXTURE_2D, texTo);
   gl.uniform1i(loc.to, 1);
   gl.uniform1f(loc.progress, progress);
-  gl.uniform2f(loc.resolution, WIDTH, HEIGHT);
-  if (colors) {
-    gl.uniform3f(loc.accent, ...colors.accent);
-    gl.uniform3f(loc.accentDark, ...colors.dark);
-    gl.uniform3f(loc.accentBright, ...colors.bright);
-  }
+  gl.uniform2f(loc.resolution, width, height);
+  gl.uniform3f(loc.accent, ...colors.accent);
+  gl.uniform3f(loc.accentDark, ...colors.dark);
+  gl.uniform3f(loc.accentBright, ...colors.bright);
   gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
   gl.enableVertexAttribArray(loc.aPos);
   gl.vertexAttribPointer(loc.aPos, 2, gl.FLOAT, false, 0, 0);
@@ -125,13 +155,11 @@ export function createTexture(gl: WebGLRenderingContext): WebGLTexture {
   return tex;
 }
 
-export function uploadTexture(
+export function uploadTextureSource(
   gl: WebGLRenderingContext,
   tex: WebGLTexture,
-  canvas: HTMLCanvasElement,
+  source: TexImageSource,
 ): void {
   gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
-  canvas.width = 0;
-  canvas.height = 0;
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
 }

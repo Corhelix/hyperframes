@@ -1,4 +1,4 @@
-import { lintHyperframeHtml } from "../lint/hyperframeLinter";
+import { linkedSources, lintHyperframeHtml } from "@hyperframes/lint";
 
 export type HyperframeStaticFailureReason =
   | "missing_composition_id"
@@ -13,8 +13,14 @@ export type HyperframeStaticGuardResult = {
   failureReason: HyperframeStaticFailureReason | null;
 };
 
-export function validateHyperframeHtmlContract(html: string): HyperframeStaticGuardResult {
-  const result = lintHyperframeHtml(html);
+export async function validateHyperframeHtmlContract(
+  html: string,
+  project?: { dir: string; compSrcPath?: string },
+): Promise<HyperframeStaticGuardResult> {
+  const result = await lintHyperframeHtml(
+    html,
+    project && linkedSources(project.dir, html, project.compSrcPath),
+  );
   const missingKeys = result.findings
     .filter((finding) => finding.severity === "error")
     .map((finding) => finding.message);

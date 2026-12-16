@@ -1,6 +1,8 @@
 # @hyperframes/producer
 
-Full HTML-to-video rendering pipeline: capture frames with Chrome's BeginFrame API, encode with FFmpeg, mix audio — all in one call.
+Render a HyperFrames project to a finished video from Node.js: compile, capture frames, encode, and mix audio in one call.
+
+For a terminal workflow, use [`npx hyperframes render`](https://hyperframes.heygen.com/developers/cli) instead.
 
 ## Install
 
@@ -8,68 +10,80 @@ Full HTML-to-video rendering pipeline: capture frames with Chrome's BeginFrame A
 npm install @hyperframes/producer
 ```
 
-**Requirements:** Node.js >= 22, Chrome/Chromium (auto-downloaded), FFmpeg
+Needs Node.js 22.19 or newer, FFmpeg, and the pinned `chrome-headless-shell`: run `npx hyperframes browser ensure` once, or point `PRODUCER_HEADLESS_SHELL_PATH` at a browser.
 
 ## Usage
 
-### Render a video
-
-```typescript
+```ts
 import { createRenderJob, executeRenderJob } from "@hyperframes/producer";
 
-const job = createRenderJob({
-  inputPath: "./my-composition.html",
-  outputPath: "./output.mp4",
-  width: 1920,
-  height: 1080,
-  fps: 30,
-});
+const job = createRenderJob({ fps: 30, quality: "standard", format: "mp4" });
 
-const result = await executeRenderJob(job, (progress) => {
-  console.log(`${Math.round(progress.percent * 100)}%`);
+await executeRenderJob(job, "./my-project", "./renders/video.mp4", (currentJob, message) => {
+  console.log(`${Math.round(currentJob.progress)}% ${message}`);
 });
-
-console.log(result.outputPath); // ./output.mp4
 ```
 
-### Run as an HTTP server
+`format` also takes `"webm"`, `"mov"`, `"gif"`, `"png-sequence"` and `"hls"`. The entry file defaults to `index.html`; set `entryFile` for another one.
 
-The producer can also run as a render server, accepting render requests over HTTP:
+## API
 
-```typescript
-import { startServer } from "@hyperframes/producer";
+| Import                                | Use it for                                                                |
+| ------------------------------------- | ------------------------------------------------------------------------- |
+| `createRenderJob`, `executeRenderJob` | Render one project in this process                                        |
+| `startServer`, `createProducerApp`    | Run renders behind an HTTP server (token required; see the docs)          |
+| `@hyperframes/producer/distributed`   | Split one render across machines: `planV2`, `renderChunkV2`, `assembleV2` |
 
-await startServer({ port: 8080 });
-// POST /render with a RenderConfig body
+### Distributed rendering
+
+The distributed functions work on local paths; moving files between machines is up to you (the AWS Lambda and Cloud Run packages do it for you). They accept `mp4`, `mov`, `webm` and `png-sequence` at an integer frame rate, and refuse HDR with `FormatNotSupportedInDistributedError`.
+
+```ts
+import { assembleV2, planV2, renderChunkV2 } from "@hyperframes/producer/distributed";
+
+const plan = await planV2(
+  "./my-project",
+  { fps: 30, width: 1920, height: 1080, format: "mp4" },
+  "./plan",
+);
+
+const chunks = [];
+for (let i = 0; i < plan.chunkCount; i += 1) {
+  chunks.push(await renderChunkV2("./plan", i, `./chunks/${i}.mp4`));
+}
+
+await assembleV2(
+  "./plan",
+  chunks.map((_, i) => `./chunks/${i}.mp4`),
+  "./renders/video.mp4",
+  {
+    chunkCaptureModes: chunks.map((chunk) => chunk.captureMode),
+    chunkLaunchModes: chunks.map((chunk) => chunk.launchCaptureMode),
+  },
+);
 ```
 
-### Configuration
+Cloud adapters should use `planV2WithPublisher` to publish plan files straight to object storage.
 
-`RenderConfig` controls the render pipeline:
+## Where each step lives
 
-| Option       | Default      | Description                                        |
-| ------------ | ------------ | -------------------------------------------------- |
-| `inputPath`  | —            | Path to the HTML composition                       |
-| `outputPath` | —            | Output video file path                             |
-| `width`      | 1920         | Frame width in pixels                              |
-| `height`     | 1080         | Frame height in pixels                             |
-| `fps`        | 30           | Frames per second (24, 30, or 60)                  |
-| `quality`    | `"standard"` | Encoder preset (`"draft"`, `"standard"`, `"high"`) |
+`executeRenderJob` in `src/services/renderOrchestrator.ts` runs the stages in
+`src/services/render/stages/`, in this order:
 
-## How it works
+- `compileStage.ts`, `probeStage.ts`, `extractVideosStage.ts`, `audioStage.ts`
+- `src/services/render/captureCost.ts` sizes the worker count
+  (`runCaptureCalibration`, then `resolveRenderWorkerCount`)
+- `createCapturePlan` in `src/services/render/capturePlan.ts` picks the capture
+  kind: streaming, disk, segmented or HDR layered
+- capture: `captureStreamingStage.ts`, `captureSegmentedStage.ts` and
+  `captureHdrStage.ts` encode as they capture; disk capture (`captureStage.ts`)
+  encodes afterwards in `encodeStage.ts`
+- `assembleStage.ts`, except for PNG sequences and GIF, which are written
+  directly
 
-1. **Serve** — spins up a local file server for the HTML composition
-2. **Capture** — opens the page in headless Chrome, seeks frame-by-frame via `HeadlessExperimental.beginFrame`, captures screenshots
-3. **Encode** — pipes frames through FFmpeg (with GPU encoder detection and chunked concat)
-4. **Mix** — extracts `<audio>` elements and mixes them into the final video
-5. **Finalize** — applies faststart for streaming-friendly MP4
+The job's `producerConfig` is used when present; otherwise `resolveConfig` in
+`packages/engine/src/config.ts` builds it.
 
 ## Documentation
 
-Full documentation: [hyperframes.heygen.com/packages/producer](https://hyperframes.heygen.com/packages/producer)
-
-## Related packages
-
-- [`@hyperframes/core`](../core) — types, parsers, frame adapters
-- [`@hyperframes/engine`](../engine) — lower-level capture and encode primitives
-- [`hyperframes`](../cli) — CLI
+[hyperframes.heygen.com/packages/producer](https://hyperframes.heygen.com/packages/producer): output formats, HLS, transparent video, the render server and its settings.
