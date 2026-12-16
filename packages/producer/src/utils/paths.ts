@@ -2,7 +2,26 @@
  * Path resolution utilities for the render pipeline.
  */
 
-import { resolve, basename, join, relative, isAbsolute } from "node:path";
+import {
+  basename,
+  join,
+  sep,
+  resolve as nodeResolve,
+  relative as nodeRelative,
+  isAbsolute as nodeIsAbsolute,
+} from "node:path";
+import { fileURLToPath } from "node:url";
+import { isPrivateFileUnder, isSafePath, isStudioPrivatePath } from "@hyperframes/core/safe-path";
+import {
+  type LeftOutReason,
+  leftOutWarning,
+  linksOutside,
+  type OutsideFilePolicy,
+  outsideLinkRefusal,
+} from "@hyperframes/studio-server/outside-file";
+
+export type { OutsideFilePolicy };
+import { realFilePath } from "@hyperframes/studio-server/safe-path";
 
 export interface RenderPaths {
   absoluteProjectDir: string;
@@ -11,7 +30,21 @@ export interface RenderPaths {
 
 const DEFAULT_RENDERS_DIR =
   process.env.PRODUCER_RENDERS_DIR ??
-  resolve(new URL(import.meta.url).pathname, "../../..", "renders");
+  // fileURLToPath (not URL.pathname): on Windows .pathname is "/D:/..." which
+  // resolves to a bogus renders dir.
+  nodeResolve(fileURLToPath(import.meta.url), "../../..", "renders");
+
+type PathModuleLike = {
+  resolve: (...segments: string[]) => string;
+  relative: (from: string, to: string) => string;
+  isAbsolute: (path: string) => boolean;
+};
+
+const LEADING_PARENT_SEGMENT_RE = /^\.\.(?:[\\/]|$)/;
+
+type IsPathInsideOptions = {
+  pathModule?: PathModuleLike;
+};
 
 /**
  * Cross-platform containment check.
@@ -25,15 +58,56 @@ const DEFAULT_RENDERS_DIR =
  * Both inputs are normalised via `resolve()` so callers don't need to.
  * Equality counts as "inside" (a directory contains itself).
  */
-export function isPathInside(childPath: string, parentPath: string): boolean {
-  const absChild = resolve(childPath);
-  const absParent = resolve(parentPath);
+export function isPathInside(
+  childPath: string,
+  parentPath: string,
+  options: IsPathInsideOptions = {},
+): boolean {
+  const resolvePath = options.pathModule?.resolve ?? nodeResolve;
+  const relativePath = options.pathModule?.relative ?? nodeRelative;
+  const isPathAbsolute = options.pathModule?.isAbsolute ?? nodeIsAbsolute;
+  const absChild = resolvePath(childPath);
+  const absParent = resolvePath(parentPath);
   if (absChild === absParent) return true;
-  const rel = relative(absParent, absChild);
+  const rel = relativePath(absParent, absChild);
   // `relative()` returns "" when paths are equal, ".." or "..\\foo" when child
   // is above the parent, and an absolute path when they live on different
   // drives/volumes (Windows) — none of which count as "inside".
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+  return rel !== "" && !LEADING_PARENT_SEGMENT_RE.test(rel) && !isPathAbsolute(rel);
+}
+
+/** True when `assetRoot` is set and `path`, symlinks resolved, leaves it. */
+export function escapesAssetRoot(path: string, assetRoot: string | undefined): boolean {
+  return assetRoot !== undefined && !isSafePath(assetRoot, path);
+}
+
+/** Why a trusted local render leaves out `path`, which leads outside `projectDir`, as publish does; null to bring it in. */
+export function outsideAssetRefusal(
+  projectDir: string,
+  path: string,
+  policy: OutsideFilePolicy = {},
+): LeftOutReason | null {
+  if (linksOutside(projectDir, path)) return outsideLinkRefusal(projectDir, path, policy);
+  const privateByAnotherSpelling =
+    !isPathInside(path, projectDir) && isPrivateFileUnder(projectDir, path, isStudioPrivatePath);
+  return privateByAnotherSpelling ? "blocklisted" : null;
+}
+
+export const leftOutOfRender = (file: string, reference: string, reason: LeftOutReason): string =>
+  leftOutWarning(file, reference, reason, "render");
+
+/** True, after a warning, when a trusted local render must not serve or copy `path`, a project file that leads outside. */
+export function refusesOutsideLink(
+  projectDir: string,
+  path: string,
+  warn: (line: string) => void,
+  policy: OutsideFilePolicy = {},
+) {
+  const refusal = outsideAssetRefusal(projectDir, path, policy);
+  if (!refusal) return false;
+  const file = nodeRelative(projectDir, path).split(sep).join("/");
+  warn(leftOutOfRender(file, realFilePath(path), refusal));
+  return true;
 }
 
 /**
@@ -86,15 +160,23 @@ export function toExternalAssetKey(absPath: string): string {
   return "hf-ext/" + normalised;
 }
 
+export function formatCaptureFrameName(index: number, ext: string): string {
+  return `frame_${String(index).padStart(6, "0")}.${ext}`;
+}
+
+export function formatExportFrameName(index: number, ext: string): string {
+  return `frame_${String(index + 1).padStart(6, "0")}.${ext}`;
+}
+
 export function resolveRenderPaths(
   projectDir: string,
   outputPath: string | null | undefined,
   rendersDir: string = DEFAULT_RENDERS_DIR,
 ): RenderPaths {
-  const absoluteProjectDir = resolve(projectDir);
+  const absoluteProjectDir = nodeResolve(projectDir);
   const projectName = basename(absoluteProjectDir);
   const resolvedOutputPath = outputPath ?? join(rendersDir, `${projectName}.mp4`);
-  const absoluteOutputPath = resolve(resolvedOutputPath);
+  const absoluteOutputPath = nodeResolve(resolvedOutputPath);
 
   return { absoluteProjectDir, absoluteOutputPath };
 }
